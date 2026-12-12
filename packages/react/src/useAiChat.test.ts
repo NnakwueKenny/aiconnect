@@ -211,6 +211,43 @@ test('a question sent while an answer runs stops that answer, which stays out of
   ]);
 });
 
+// The component of the hook mounts, then leaves the page: each effect of its last render runs, then every cleanup.
+function unmount(): void {
+  for (const effect of cells.effects.splice(0)) {
+    const cleanup = effect();
+    if (typeof cleanup === 'function') {
+      cells.cleanups.push(cleanup as () => void);
+    }
+  }
+  runCleanups();
+}
+
+test('a module that leaves the page stops the answer it runs, with no failure to show', async () => {
+  const { session, requests, asked } = heldFirstSession('error');
+  const { chat } = useConnectedChat(session);
+  const first = chat.send('Which book first?');
+  await asked(1);
+  unmount();
+  // Read before the answer ends, since an answer that goes on running never ends here.
+  assert.equal(requests[0].signal?.aborted, true);
+  await first;
+  assert.equal(cells.values[6], null);
+});
+
+test('a chat that left the page sends nothing more, as a question queued before it left', async () => {
+  const { session, requests } = bookSession('Try Piranesi.');
+  const { chat, turns } = useConnectedChat(session);
+  unmount();
+  await chat.send('Which book first?');
+  assert.equal(requests.length, 0);
+  assert.deepEqual(turns(), []);
+});
+
+test('a module that leaves the page with no answer running stops nothing', () => {
+  useConnectedChat(bookSession('Try Piranesi.').session);
+  assert.doesNotThrow(unmount);
+});
+
 test('stop flags the turn it cut, and a stop or a question once the answer ended flags nothing', async () => {
   const { session, asked } = heldFirstSession('error', 'Try Piranesi.');
   const { chat, turns } = useConnectedChat(session);
@@ -224,7 +261,7 @@ test('stop flags the turn it cut, and a stop or a question once the answer ended
   assert.deepEqual(turns().map(({ stopped }) => stopped), [true, undefined, undefined]);
 });
 
-test('an answer filtered to no text after its tool ran shows it stopped, and Ask again asks it once', async () => {
+test('an answer filtered to no text after its tool ran fails, and Ask again asks it once', async () => {
   const replies: ChatResponse[] = [
     { message: { role: 'assistant', content: '', toolCalls: [{ id: 'c1', name: 'search', arguments: {} }] },
       finishReason: 'toolCalls', model: 'm' },
@@ -243,6 +280,7 @@ test('an answer filtered to no text after its tool ran shows it stopped, and Ask
   assert.equal(turns()[0].tools.length, 1);
   assert.deepEqual(cells.values[6], {
     text: builtInFailureMessages.en.codes.answer_interrupted, code: 'answer_interrupted',
+    detail: 'The answer ended without any text, with the finish reason contentFilter',
   });
   chat.dropFailedTurn();
   assert.deepEqual(turns(), []);
@@ -333,7 +371,11 @@ function openTab(t: { after: (cleanup: () => void) => void }): Map<string, strin
     removeItem: (key: string) => void values.delete(key),
   };
   Object.assign(globalThis, { window: { sessionStorage, addEventListener() {}, removeEventListener() {} } });
-  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  // The chat leaves the page before the tab goes, so its cleanups find the window they listened on.
+  t.after(() => {
+    runCleanups();
+    Reflect.deleteProperty(globalThis, 'window');
+  });
   return values;
 }
 
@@ -360,9 +402,10 @@ function useRenderedChat(options: UseAiChatOptions) {
 // Lets the settled state the effects wait for arrive.
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-// The cells after the hook's own: the name the conversation is kept under, whether the page settled which AI
+// The cells after the hook's own, the ref of whether the chat left the page included: the name the conversation is
+// kept under, whether the page settled which AI
 // answers it, the latest values of the hook, then whether the page took the conversation back.
-const restoredCell = 10;
+const restoredCell = 11;
 const turnsCell = 4;
 
 const PIRANESI = 'https://books.example/piranesi';
@@ -506,4 +549,18 @@ test('a site that forgets the conversation at its own sign out starts the chat o
   assert.equal(tab.size, 0);
   assert.deepEqual(cells.values[turnsCell], []);
   assert.deepEqual((cells.values[0] as { current: ChatMessage[] }).current.map(({ role }) => role), ['system']);
+});
+
+test('an answer ending with no text and no tool call gives the visitor its words and the site the cause', async () => {
+  const session: ProviderSession = {
+    providerId: 'aiwallet', model: 'm',
+    chat: async () => ({ message: { role: 'assistant', content: '' }, finishReason: 'stop', model: 'm' }),
+  };
+  connect(session);
+  const chat = useAiChat({ system: 'You answer about books.' });
+  await chat.send('Which book should I read?');
+  const failure = cells.values[6] as { text: string; detail: string };
+  assert.equal(failure.text, builtInFailureMessages.en.codes.answer_interrupted);
+  assert.doesNotMatch(failure.text, /finish reason/);
+  assert.equal(failure.detail, 'The answer ended without any text, with the finish reason stop');
 });
